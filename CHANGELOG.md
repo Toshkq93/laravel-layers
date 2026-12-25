@@ -3,6 +3,18 @@
 All notable changes to this package are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+## [1.3.0] - 2026-12-25
+
+### Added
+
+- `make:layers Invoice --module=Billing` generates into a module of [toshkq93/laravel-boundaries](https://github.com/toshkq93/laravel-boundaries): classes into `Modules\Billing\...`, routes into the module's `routes/api.php`, the factory and the tests into `database/factories/Billing` and `tests/Feature/Billing`. Input DTOs go into `Http/Data`, internal to the module; only the output DTOs are in the public `Data/`. Foreign keys to tables of other modules use the factories in `database/factories/<Module>`. Model names are looked up in the module, and `--all-models` takes the models of the module.
+
+### Fixed
+
+- CI ran every job on the default PHP version of `setup-php` instead of the one in the matrix.
+
 ## [1.2.0] - 2026-11-17
 
 ### Added

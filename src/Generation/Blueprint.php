@@ -6,7 +6,6 @@ namespace Toshkq93\LaravelLayers\Generation;
 
 use Illuminate\Database\Eloquent\Factories\Factory;
 use Illuminate\Database\Eloquent\Model;
-use Illuminate\Support\Str;
 use Throwable;
 use Toshkq93\LaravelLayers\Schema\ModelDefinition;
 
@@ -139,31 +138,38 @@ final class Blueprint
      */
     public function relatedFactory(string $table): ?string
     {
-        $namespace = $this->naming->namespace(Layer::Factory);
-
         // The factory of a model generated in the same run.
         $batchModel = array_search($table, $this->batch, true);
 
         if ($batchModel !== false && $this->generates(Layer::Factory)) {
-            return $namespace.'\\'.class_basename($batchModel).$this->naming->suffix(Layer::Factory);
-        }
-        $class = $namespace.'\\'.Str::studly(Str::singular($table)).$this->naming->suffix(Layer::Factory);
-
-        if (! class_exists($class) || ! is_subclass_of($class, Factory::class)) {
-            return null;
+            return $this->naming->namespace(Layer::Factory).'\\'.class_basename($batchModel).$this->naming->suffix(Layer::Factory);
         }
 
+        foreach ($this->naming->factoryCandidates($table) as $class) {
+            if ($this->buildsTable($class, $table)) {
+                return $class;
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * @phpstan-assert-if-true class-string<Factory<Model>> $class
+     */
+    private function buildsTable(string $class, string $table): bool
+    {
         try {
+            if (! class_exists($class) || ! is_subclass_of($class, Factory::class)) {
+                return false;
+            }
+
             $model = $class::new()->modelName();
         } catch (Throwable) {
-            return null;
+            return false;
         }
 
-        if (! class_exists($model) || ! is_subclass_of($model, Model::class)) {
-            return null;
-        }
-
-        return (new $model)->getTable() === $table ? $class : null;
+        return class_exists($model) && is_subclass_of($model, Model::class) && (new $model)->getTable() === $table;
     }
 
     /**

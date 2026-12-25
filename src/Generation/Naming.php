@@ -34,6 +34,7 @@ final class Naming
     /**
      * @param  array<string, array{namespace: string, suffix?: string, extends?: string|null, path?: string}>  $layers
      * @param  string  $properties  'camel' or 'snake' (from the config, checked here)
+     * @param  array<string, string|null>  $relatedFactories  more places with factories of related tables (modules): namespace => directory, null when only the class name is tried
      */
     public function __construct(
         private readonly ModelDefinition $model,
@@ -42,9 +43,47 @@ final class Naming
         private readonly string $appPath,
         private readonly string $properties = self::PROPERTIES_CAMEL,
         private readonly ?string $basePath = null,
+        private readonly array $relatedFactories = [],
     ) {
         if (! in_array($properties, [self::PROPERTIES_CAMEL, self::PROPERTIES_SNAKE], true)) {
             throw new InvalidArgumentException("Unknown property naming [{$properties}]. Use 'camel' or 'snake'.");
+        }
+    }
+
+    /**
+     * Layer config with the layers a published config/layers.php may lack.
+     *
+     * @param  array<string, array{namespace: string, suffix?: string, extends?: string|null, path?: string}>  $layers
+     * @return array<string, array{namespace: string, suffix?: string, extends?: string|null, path?: string}>
+     */
+    public static function withDefaults(array $layers): array
+    {
+        return $layers + self::ADDED_LATER;
+    }
+
+    /**
+     * Classes that may be the factory of a related table, the likeliest first:
+     * by the table name (users -> UserFactory) in every namespace, then the
+     * rest of the known directories (catalog_products -> Catalog\ProductFactory).
+     *
+     * @return iterable<string>
+     */
+    public function factoryCandidates(string $table): iterable
+    {
+        $suffix = $this->suffix(Layer::Factory);
+
+        foreach (array_keys([$this->namespace(Layer::Factory) => null] + $this->relatedFactories) as $namespace) {
+            yield $namespace.'\\'.Str::studly(Str::singular($table)).$suffix;
+        }
+
+        foreach ($this->relatedFactories as $namespace => $directory) {
+            if ($directory === null) {
+                continue;
+            }
+
+            foreach (glob($this->absolute($directory)."/*{$suffix}.php") ?: [] as $file) {
+                yield $namespace.'\\'.basename($file, '.php');
+            }
         }
     }
 
@@ -134,13 +173,7 @@ final class Naming
     {
         // Layers outside app/ (factories, tests) declare their directory explicitly.
         if (isset($this->config($layer)['path'])) {
-            $dir = $this->config($layer)['path'];
-
-            if (! str_starts_with($dir, '/')) {
-                $dir = rtrim($this->basePath ?? dirname($this->appPath), '/').'/'.$dir;
-            }
-
-            return rtrim($dir, '/').'/'.$this->class($layer, $action).'.php';
+            return $this->absolute($this->config($layer)['path']).'/'.$this->class($layer, $action).'.php';
         }
 
         $namespace = $this->namespace($layer);
@@ -153,6 +186,15 @@ final class Naming
         $relative = str_replace('\\', '/', substr($namespace, strlen($root) + 1));
 
         return rtrim($this->appPath, '/').($relative !== '' ? '/'.$relative : '').'/'.$this->class($layer, $action).'.php';
+    }
+
+    private function absolute(string $dir): string
+    {
+        if (! str_starts_with($dir, '/')) {
+            $dir = rtrim($this->basePath ?? dirname($this->appPath), '/').'/'.$dir;
+        }
+
+        return rtrim($dir, '/');
     }
 
     /** @return array{namespace: string, suffix?: string, extends?: string|null, path?: string} */

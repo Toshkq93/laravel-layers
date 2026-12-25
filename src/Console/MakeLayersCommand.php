@@ -8,6 +8,8 @@ use Illuminate\Console\Command;
 use Illuminate\Filesystem\Filesystem;
 use InvalidArgumentException;
 use RuntimeException;
+use Toshkq93\Boundaries\Modules\Module;
+use Toshkq93\Boundaries\Modules\ModuleRegistry;
 use Toshkq93\LaravelLayers\Generation\Action;
 use Toshkq93\LaravelLayers\Generation\Blueprint;
 use Toshkq93\LaravelLayers\Generation\Layer;
@@ -18,6 +20,7 @@ use Toshkq93\LaravelLayers\Generation\ProviderWriter;
 use Toshkq93\LaravelLayers\Generation\RouteGroup;
 use Toshkq93\LaravelLayers\Generation\RouteWriter;
 use Toshkq93\LaravelLayers\Generation\StubRenderer;
+use Toshkq93\LaravelLayers\Generation\TargetModule;
 use Toshkq93\LaravelLayers\Schema\ModelInspector;
 
 use function Laravel\Prompts\multiselect;
@@ -26,7 +29,8 @@ class MakeLayersCommand extends Command
 {
     protected $signature = 'make:layers
         {model?* : Model names (Post, Blog/Post) or fully qualified classes; several are generated in one run}
-        {--all-models : Every Eloquent model of the application (app/Models, or app/ without it)}
+        {--all-models : Every Eloquent model of the application (app/Models, or app/ without it) or of the module}
+        {--module= : Generate into a module of toshkq93/laravel-boundaries (Billing)}
         {--all : Generate every layer except the gate, the contract and the middleware (add --gate, --contract, --middleware)}
         {--input : Input DTOs, one per action (validation)}
         {--output : Output DTO}
@@ -65,9 +69,12 @@ class MakeLayersCommand extends Command
     /** Layers left out of --all and the defaults: generated only when asked for. */
     private const OPT_IN = [Layer::Policy, Layer::Contract, Layer::Middleware];
 
+    private ?TargetModule $module = null;
+
     public function handle(Filesystem $files, ModelInspector $inspector): int
     {
         try {
+            $this->module = $this->module();
             $definitions = ModelOrder::sort(array_map(
                 fn (string $class) => $inspector->inspect($class),
                 $this->models(),
@@ -76,11 +83,12 @@ class MakeLayersCommand extends Command
             $actions = $this->actions();
             $namings = array_map(fn ($definition) => new Naming(
                 $definition,
-                config('layers.layers'),
-                $this->laravel->getNamespace(),
-                app_path(),
+                $this->module?->layers(Naming::withDefaults(config('layers.layers')), $this->laravel->getNamespace()) ?? config('layers.layers'),
+                $this->rootNamespace(),
+                $this->rootPath(),
                 config('layers.properties', Naming::PROPERTIES_CAMEL),
                 base_path(),
+                $this->relatedFactories(),
             ), $definitions);
         } catch (InvalidArgumentException|RuntimeException $e) {
             $this->components->error($e->getMessage());
@@ -127,6 +135,63 @@ class MakeLayersCommand extends Command
         }
 
         return self::SUCCESS;
+    }
+
+    /**
+     * @throws InvalidArgumentException
+     */
+    private function module(): ?TargetModule
+    {
+        $name = $this->option('module');
+
+        if ($name === null) {
+            return null;
+        }
+
+        if (! class_exists(ModuleRegistry::class)) {
+            throw new InvalidArgumentException('--module needs toshkq93/laravel-boundaries: composer require toshkq93/laravel-boundaries');
+        }
+
+        $module = $this->laravel->make(ModuleRegistry::class)->find($name);
+
+        if ($module === null) {
+            throw new InvalidArgumentException("Module [{$name}] not found. Create it with: php artisan make:module {$name}");
+        }
+
+        return new TargetModule($module->name, $module->namespace, $module->path);
+    }
+
+    /**
+     * Factories of the application and of the other modules, for foreign keys that leave the module.
+     *
+     * @return array<string, string|null>
+     */
+    private function relatedFactories(): array
+    {
+        $factory = config('layers.layers.factory');
+
+        if ($this->module === null || $factory === null) {
+            return [];
+        }
+
+        return $this->module->factories($factory, array_values(array_map(
+            fn (Module $module) => $module->name,
+            $this->laravel->make(ModuleRegistry::class)->all(),
+        )));
+    }
+
+    /** Root namespace of the generated classes: App\ or Modules\Billing\ */
+    private function rootNamespace(): string
+    {
+        return $this->module !== null ? $this->module->namespace.'\\' : $this->laravel->getNamespace();
+    }
+
+    /** Directory of the root namespace: app/ or modules/Billing, or a path inside it. */
+    private function rootPath(string $path = ''): string
+    {
+        $root = $this->module !== null ? $this->module->path : app_path();
+
+        return $path === '' ? $root : $root.'/'.$path;
     }
 
     private function generate(Filesystem $files, Blueprint $blueprint): void
@@ -260,19 +325,19 @@ class MakeLayersCommand extends Command
     }
 
     /**
-     * Non-abstract Eloquent models in app/Models (or app/ when there is no
+     * Non-abstract Eloquent models in app/Models or the module's Models (or app/ when there is no
      * Models directory), the way Laravel's model:show looks them up.
      *
      * @return list<class-string>
      */
     private function discoverModels(): array
     {
-        $dir = is_dir(app_path('Models')) ? app_path('Models') : app_path();
+        $dir = is_dir($this->rootPath('Models')) ? $this->rootPath('Models') : $this->rootPath();
         $models = [];
 
         foreach ((new \Symfony\Component\Finder\Finder)->files()->in($dir)->name('*.php')->sortByName() as $file) {
-            $relative = str_replace(['/', '.php'], ['\\', ''], ltrim(substr($file->getPathname(), strlen(app_path())), '/'));
-            $class = $this->laravel->getNamespace().$relative;
+            $relative = str_replace(['/', '.php'], ['\\', ''], ltrim(substr($file->getPathname(), strlen($this->rootPath())), '/'));
+            $class = $this->rootNamespace().$relative;
 
             if (class_exists($class) && is_subclass_of($class, \Illuminate\Database\Eloquent\Model::class)
                 && ! (new \ReflectionClass($class))->isAbstract()) {
@@ -291,7 +356,7 @@ class MakeLayersCommand extends Command
     private function resolveModel(string $name): string
     {
         $name = trim(str_replace('/', '\\', $name), '\\');
-        $root = $this->laravel->getNamespace();
+        $root = $this->rootNamespace();
 
         foreach ([$name, $root.'Models\\'.$name, $root.$name] as $class) {
             if (class_exists($class)) {
@@ -299,7 +364,7 @@ class MakeLayersCommand extends Command
             }
         }
 
-        throw new InvalidArgumentException("Model [{$name}] not found.");
+        throw new InvalidArgumentException("Model [{$name}] not found".($this->module !== null ? " in the {$this->module->name} module. Pass the full class name for a model outside of it." : '.'));
     }
 
     /**
@@ -307,8 +372,8 @@ class MakeLayersCommand extends Command
      */
     private function writeBinding(Filesystem $files, Blueprint $blueprint, bool $dryRun): void
     {
-        $provider = $this->laravel->getNamespace().'Providers\\RepositoryServiceProvider';
-        $path = app_path('Providers/RepositoryServiceProvider.php');
+        $provider = $this->rootNamespace().'Providers\\RepositoryServiceProvider';
+        $path = $this->rootPath('Providers/RepositoryServiceProvider.php');
         $writer = new ProviderWriter($files, new StubRenderer(base_path('stubs/layers')));
 
         if ($dryRun) {
@@ -346,7 +411,7 @@ class MakeLayersCommand extends Command
         }
 
         $writer = new RouteWriter($files);
-        $path = base_path(config('layers.routes.file', 'routes/api.php'));
+        $path = $this->module !== null ? $this->rootPath('routes/api.php') : base_path(config('layers.routes.file', 'routes/api.php'));
 
         if ($dryRun) {
             $this->components->twoColumnDetail($this->relative($path), '<fg=cyan>would add routes</>');
@@ -363,6 +428,11 @@ class MakeLayersCommand extends Command
             default => '<fg=green>routes added</>',
         });
 
+        // The service provider of a module loads its routes/api.php.
+        if ($this->module !== null) {
+            return;
+        }
+
         $registered = $writer->ensureRegistered(base_path('bootstrap/app.php'), $path, base_path());
 
         if ($registered === true) {
@@ -373,7 +443,8 @@ class MakeLayersCommand extends Command
     }
 
     /**
-     * Laravel discovers App\Policies\{Model}Policy for App\Models\{Model};
+     * Laravel discovers App\Policies\{Model}Policy for App\Models\{Model}
+     * (and Modules\Billing\Policies for Modules\Billing\Models);
      * any other location must be registered by hand.
      */
     private function policyHint(Blueprint $blueprint): void
@@ -384,7 +455,7 @@ class MakeLayersCommand extends Command
 
         $policy = $blueprint->naming->fqcn(Layer::Policy);
         $model = $blueprint->model->class;
-        $root = $this->laravel->getNamespace();
+        $root = $this->rootNamespace();
         $name = $blueprint->model->name();
 
         $discovered = in_array($model, [$root.'Models\\'.$name, $root.$name], true)

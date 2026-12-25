@@ -122,6 +122,25 @@ php artisan make:layers Post --service
 php artisan make:layers Post --controller --force
 ```
 
+### Modules
+
+With [toshkq93/laravel-boundaries](https://github.com/toshkq93/laravel-boundaries) installed, `--module` generates into a module instead of `app/`:
+
+```bash
+php artisan make:layers Invoice --all --module=Billing
+```
+
+| What | Where |
+|------|-------|
+| Classes | `modules/Billing`, in the folders of the config: `App\Services` becomes `Modules\Billing\Services` |
+| Input DTOs | `modules/Billing/Http/Data`, e.g. `Modules\Billing\Http\Data\Invoice\StoreInvoiceData`. An input namespace you changed in the config is kept: `App\Http\Requests` becomes `Modules\Billing\Http\Requests` |
+| Routes | `modules/Billing/routes/api.php`, loaded by the module's service provider |
+| Factory, tests | `database/factories/Billing`, `tests/Feature/Billing`: composer and phpunit find them without changes |
+
+`Invoice` is `Modules\Billing\Models\Invoice`; pass the full class name for a model outside the module. `--all-models` takes every model of the module. The output DTOs land in `Data/Output`, and `Data/` is part of the module's public API by default. Everything else, the input DTOs included, stays internal.
+
+Relations to models of other modules are left out of the DTOs and resources. A foreign key to a table of another module uses that module's factory from `database/factories/<Module>`, matched by the table of its model. Without one, the generated factory has `null` and a `TODO`, so create the other module's factory first (`make:layers Product --factory --module=Catalog`).
+
 ### Actions
 
 | Action | Route | Input DTO | Repository | Policy ability |

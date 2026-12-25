@@ -5,6 +5,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [1.3.1] - 2026-12-25
+
+### Fixed
+
+- `make:layers` added a second `use` with the same short name to a routes file that already imports another class under it (`App\Http\Controllers\Api\InvoiceController` in the `routes/api.php` of a module, then `make:layers Invoice --module=Billing`), and the application failed with "Cannot use ... because the name is already in use". The route block now has the fully qualified name of the class in this case. The same goes for the middleware and the `Route` facade (`use Route;`). An existing alias of the class is used as is. If 1.3.0 left such a file, delete the second `use` and run `make:layers` with `--route --force` again.
+
 ## [1.3.0] - 2026-12-25
 
 ### Added

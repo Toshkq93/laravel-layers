@@ -48,7 +48,7 @@ final class RouteGroup
     }
 
     /** Route::prefix('v1')->middleware(['auth:sanctum'])->name('v1.')->group(function () { */
-    public function opening(): string
+    public function opening(string $facade = 'Route'): string
     {
         $calls = [];
 
@@ -66,7 +66,7 @@ final class RouteGroup
 
         $calls[] = 'group(function () {';
 
-        return 'Route::'.implode('->', $calls);
+        return $facade.'::'.implode('->', $calls);
     }
 
     public static function quote(string $value): string

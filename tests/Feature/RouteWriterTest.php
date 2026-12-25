@@ -7,6 +7,7 @@ namespace Toshkq93\LaravelLayers\Tests\Feature;
 use Illuminate\Database\Schema\Blueprint as Table;
 use Illuminate\Filesystem\Filesystem;
 use Illuminate\Support\Facades\Schema;
+use PHPUnit\Framework\Attributes\DataProvider;
 use Toshkq93\LaravelLayers\Generation\Action;
 use Toshkq93\LaravelLayers\Generation\Blueprint;
 use Toshkq93\LaravelLayers\Generation\Layer;
@@ -188,6 +189,97 @@ class RouteWriterTest extends TestCase
         $this->assertStringContainsString("use Illuminate\\Support\\Facades\\Route;\nuse App\\Http\\Controllers\\Api\\PostController;\n\nRoute::get('/user'", $contents);
         $this->assertSame(1, substr_count($contents, 'use Illuminate\\Support\\Facades\\Route;'));
         $this->assertStringEndsWith("// layers:Post:end\n", $contents);
+    }
+
+    #[DataProvider('takenNames')]
+    public function test_a_taken_short_name_is_not_imported_again(string $use): void
+    {
+        $path = $this->dir.'/routes/api.php';
+        file_put_contents($path, "<?php\n\n{$use}\nuse Illuminate\\Support\\Facades\\Route;\n");
+
+        $this->writer->write($this->blueprint([Layer::Route]), $path);
+        $contents = (string) file_get_contents($path);
+
+        $this->assertStringContainsString("Route::apiResource('posts', \\App\\Http\\Controllers\\Api\\PostController::class);", $contents);
+        $this->assertStringNotContainsString('use App\\Http\\Controllers\\Api\\PostController;', $contents);
+
+        // --force keeps the name.
+        $this->writer->write($this->blueprint([Layer::Route]), $path, force: true);
+        $this->assertSame($contents, file_get_contents($path));
+    }
+
+    /** @return array<string, array{string}> */
+    public static function takenNames(): array
+    {
+        return [
+            'class' => ['use Other\\PostController;'],
+            'another case' => ['use Other\\postcontroller;'],
+            'alias' => ['use Other\\Posts as PostController;'],
+            'group' => ["use Other\\{\n    Foo, // comment\n    PostController,\n};"],
+            'comma list' => ['use Other\\Foo, Other\\PostController;'],
+        ];
+    }
+
+    #[DataProvider('freeNames')]
+    public function test_a_name_used_for_something_else_is_free(string $code): void
+    {
+        $path = $this->dir.'/routes/api.php';
+        file_put_contents($path, "<?php\n\nuse Illuminate\\Support\\Facades\\Route;\n{$code}\n");
+
+        $this->writer->write($this->blueprint([Layer::Route]), $path);
+        $contents = (string) file_get_contents($path);
+
+        $this->assertStringContainsString("use App\\Http\\Controllers\\Api\\PostController;\n", $contents);
+        $this->assertStringContainsString("Route::apiResource('posts', PostController::class);", $contents);
+    }
+
+    /** @return array<string, array{string}> */
+    public static function freeNames(): array
+    {
+        return [
+            'aliased away' => ['use Other\\PostController as OtherController;'],
+            'function' => ['use function Other\\PostController;'],
+            'comment' => ['// use Other\\PostController;'],
+            'closure' => ['$x = 1; $f = function () use ($x) { return $x; };'],
+        ];
+    }
+
+    public function test_an_existing_alias_of_the_class_is_used(): void
+    {
+        $path = $this->dir.'/routes/api.php';
+        file_put_contents($path, "<?php\n\nuse App\\Http\\Controllers\\Api\\PostController as Posts;\nuse Illuminate\\Support\\Facades\\Route;\nuse Other\\PostController;\n");
+
+        $this->writer->write($this->blueprint([Layer::Route]), $path);
+        $contents = (string) file_get_contents($path);
+
+        $this->assertStringContainsString("Route::apiResource('posts', Posts::class);", $contents);
+        $this->assertSame(1, substr_count($contents, 'Api\\PostController'));
+    }
+
+    public function test_taken_names_of_the_facade_and_the_middleware(): void
+    {
+        $path = $this->dir.'/routes/api.php';
+        file_put_contents($path, "<?php\n\nuse Other\\PostMiddleware;\nuse Route;\n");
+
+        $this->writer->write($this->blueprint([Layer::Route, Layer::Middleware], group: $this->group()), $path);
+
+        $this->assertSame(<<<'PHP'
+            <?php
+
+            use Other\PostMiddleware;
+            use Route;
+            use App\Http\Controllers\Api\PostController;
+
+            // layers:start
+            \Illuminate\Support\Facades\Route::prefix('v1')->middleware(['auth:sanctum'])->name('v1.')->group(function () {
+                // layers:Post:start
+                \Illuminate\Support\Facades\Route::apiResource('posts', PostController::class)
+                    ->middleware(\App\Http\Middleware\PostMiddleware::class);
+                // layers:Post:end
+            });
+            // layers:end
+
+            PHP, file_get_contents($path));
     }
 
     public function test_registers_api_routes_in_bootstrap(): void

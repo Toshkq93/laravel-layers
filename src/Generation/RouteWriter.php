@@ -24,6 +24,9 @@ use Illuminate\Support\Str;
  *     // layers:end
  *
  * The model block is skipped when present, or replaced with $force.
+ *
+ * Classes are imported, unless the file already uses the short name for
+ * another class: then the block has the fully qualified name.
  */
 final class RouteWriter
 {
@@ -32,13 +35,18 @@ final class RouteWriter
     public const REPLACED = 'replaced';
 
     private const INDENT = '    ';
+    private const FACADE = 'Illuminate\\Support\\Facades\\Route';
 
     public function __construct(
         private readonly Filesystem $files,
     ) {}
 
-    public function block(Blueprint $blueprint): string
+    /**
+     * @param  array<string, string>  $names  FQCN => name to write in the block, the short name by default
+     */
+    public function block(Blueprint $blueprint, array $names = []): string
     {
+        $name = fn (string $class): string => $names[$class] ?? class_basename($class);
         $naming = $blueprint->naming;
         $model = $blueprint->model->name();
         $uri = $blueprint->model->plural();
@@ -56,10 +64,10 @@ final class RouteWriter
         }
 
         if ($blueprint->has(Layer::Middleware)) {
-            $calls[] = 'middleware('.$naming->class(Layer::Middleware).'::class)';
+            $calls[] = 'middleware('.$name($naming->fqcn(Layer::Middleware)).'::class)';
         }
 
-        $route = "Route::apiResource('{$uri}', ".$naming->class(Layer::Controller).'::class)'
+        $route = $name(self::FACADE)."::apiResource('{$uri}', ".$name($naming->fqcn(Layer::Controller)).'::class)'
             .implode('', array_map(fn (string $call) => "\n".self::INDENT."->{$call}", $calls)).';';
 
         return "// layers:{$model}:start\n{$route}\n// layers:{$model}:end";
@@ -76,7 +84,12 @@ final class RouteWriter
 
         $model = preg_quote($blueprint->model->name(), '/');
         $pattern = "/^([ \\t]*)\/\/ layers:{$model}:start.*?\/\/ layers:{$model}:end/ms";
-        $block = $this->block($blueprint);
+        [$names, $imports] = $this->resolveNames($contents, array_filter([
+            self::FACADE,
+            $blueprint->naming->fqcn(Layer::Controller),
+            $blueprint->has(Layer::Middleware) ? $blueprint->naming->fqcn(Layer::Middleware) : null,
+        ]));
+        $block = $this->block($blueprint, $names);
         $group = $blueprint->routeGroup;
 
         if (preg_match($pattern, $contents)) {
@@ -95,16 +108,12 @@ final class RouteWriter
             $contents = substr($contents, 0, $offset)."\n\n".$this->indent($block, self::INDENT).substr($contents, $offset);
             $status = self::CREATED;
         } else {
-            $contents = rtrim($contents)."\n\n// layers:start\n".$group->opening()."\n"
+            $contents = rtrim($contents)."\n\n// layers:start\n".$group->opening($names[self::FACADE])."\n"
                 .$this->indent($block, self::INDENT)."\n});\n// layers:end\n";
             $status = self::CREATED;
         }
 
-        $contents = $this->addImports($contents, array_filter([
-            'Illuminate\\Support\\Facades\\Route',
-            $blueprint->naming->fqcn(Layer::Controller),
-            $blueprint->has(Layer::Middleware) ? $blueprint->naming->fqcn(Layer::Middleware) : null,
-        ]));
+        $contents = $this->addImports($contents, $imports);
 
         $this->files->ensureDirectoryExists(dirname($path));
         $this->files->put($path, $contents);
@@ -118,17 +127,96 @@ final class RouteWriter
     }
 
     /**
+     * How the block refers to each class: by the name the file already
+     * imports it under, by its short name when that is free, or else by the
+     * fully qualified name.
+     *
+     * @param  list<string>  $classes
+     * @return array{array<string, string>, list<string>} FQCN => name, and the classes to import
+     */
+    private function resolveNames(string $contents, array $classes): array
+    {
+        $imported = $this->importedClasses($contents);
+        // Class names are case-insensitive.
+        $taken = array_change_key_case($imported);
+        $names = [];
+        $missing = [];
+
+        foreach ($classes as $class) {
+            $alias = array_search(strtolower($class), array_map(strtolower(...), $imported), true);
+            $short = class_basename($class);
+
+            if ($alias !== false) {
+                $names[$class] = $alias;
+            } elseif (isset($taken[strtolower($short)])) {
+                $names[$class] = '\\'.$class;
+            } else {
+                $names[$class] = $short;
+                $taken[strtolower($short)] = $class;
+                $missing[] = $class;
+            }
+        }
+
+        return [$names, $missing];
+    }
+
+    /**
+     * Classes imported by the file, with aliases, comma lists and groups:
+     * `use A\{B, C as D};`.
+     *
+     * @return array<string, string> name in the file => FQCN
+     */
+    private function importedClasses(string $contents): array
+    {
+        $statements = [];
+        $current = null;
+
+        foreach (\PhpToken::tokenize($contents) as $token) {
+            if ($token->is(T_USE)) {
+                $current = '';
+            } elseif ($current === null) {
+                continue;
+            } elseif ($token->is(';')) {
+                $statements[] = trim($current);
+                $current = null;
+            } elseif ($token->is('(')) {
+                // function () use ($x)
+                $current = null;
+            } elseif (! $token->is([T_COMMENT, T_DOC_COMMENT])) {
+                $current .= $token->is(T_WHITESPACE) ? ' ' : $token->text;
+            }
+        }
+
+        $classes = [];
+
+        foreach ($statements as $statement) {
+            [$prefix, $list] = preg_match('/^(.*)\{(.*)\}$/', $statement, $m) ? [trim($m[1]), $m[2]] : ['', $statement];
+
+            foreach (explode(',', $list) as $item) {
+                // Functions and constants have names of their own.
+                if (trim($item) === '' || preg_match('/^(function|const)\s/i', $prefix === '' ? $list : $prefix) || preg_match('/^\s*(function|const)\s/i', $item)) {
+                    continue;
+                }
+
+                $parts = preg_split('/\s+as\s+/i', trim($item)) ?: [];
+                $class = ltrim($prefix.$parts[0], '\\');
+                $classes[$parts[1] ?? class_basename($class)] = $class;
+            }
+        }
+
+        return $classes;
+    }
+
+    /**
      * @param  list<string>  $classes
      */
     private function addImports(string $contents, array $classes): string
     {
-        $missing = array_filter($classes, fn (string $class) => ! preg_match('/^use '.preg_quote($class, '/').';$/m', $contents));
-
-        if ($missing === []) {
+        if ($classes === []) {
             return $contents;
         }
 
-        $lines = implode("\n", array_map(fn (string $class) => "use {$class};", $missing));
+        $lines = implode("\n", array_map(fn (string $class) => "use {$class};", $classes));
 
         // After the last top-level use statement, or right after <?php.
         if (preg_match_all('/^use [^;]+;$/m', $contents, $matches, PREG_OFFSET_CAPTURE)) {

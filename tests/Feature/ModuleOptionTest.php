@@ -154,6 +154,26 @@ class ModuleOptionTest extends TestCase
         $this->postJson('/api/invoices', [])->assertUnprocessable();
     }
 
+    public function test_routes_of_the_module_may_import_a_controller_with_the_same_name(): void
+    {
+        $this->writeFile('modules/Billing/routes/api.php', "<?php\n\nuse App\\Http\\Controllers\\Api\\InvoiceController;\nuse Illuminate\\Support\\Facades\\Route;\n\nRoute::get('legacy-invoices', [InvoiceController::class, 'index']);\n");
+
+        $this->make(['model' => ['Invoice'], '--all' => true]);
+
+        // Two imports of one name are a fatal error here.
+        Route::prefix('api')->middleware('api')->group($this->root.'/modules/Billing/routes/api.php');
+
+        $uses = [];
+
+        foreach (Route::getRoutes()->getRoutes() as $route) {
+            $uses[$route->uri()] ??= ltrim($route->getActionName(), '\\');
+        }
+
+        $this->assertSame('App\\Http\\Controllers\\Api\\InvoiceController@index', $uses['api/legacy-invoices']);
+        $this->assertSame($this->modules.'\\Billing\\Http\\Controllers\\Api\\InvoiceController@index', $uses['api/invoices']);
+        $this->getJson('/api/invoices')->assertOk();
+    }
+
     public function test_an_input_namespace_set_in_the_config_is_kept(): void
     {
         config()->set('layers.layers.input.namespace', 'App\\Http\\Requests');
